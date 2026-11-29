@@ -20,6 +20,13 @@
 //! ```text
 //! xerj index --index <name> --file <path.ndjson> [--batch 5000] [--workers N]
 //! ```
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests may start std threads; the #1122 rule (engine/clippy.toml) guards the shipped node"
+    )
+)]
 
 // ── Global allocator ─────────────────────────────────────────────────────────
 // Use jemalloc instead of the system (glibc) malloc.  Under the heavy
@@ -175,6 +182,7 @@ mod ingest_memory_trace;
 mod share;
 mod shutdown;
 mod startup_data_dir;
+mod storage_cli;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CLI
@@ -217,6 +225,7 @@ fn is_top_level_command(arg: &str) -> bool {
             | "brain"
             | "share"
             | "feedback"
+            | "storage"
             | "memory"
             | "code"
             | "corpus"
@@ -401,6 +410,9 @@ fn help_text(feedback: bool) -> String {
          \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20xerj service --help)\n\
          \x20\x20\x20\x20xerj feedback [OPTIONS]             draft or --submit the agent field report —\n\
          \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20see xerj feedback --help\n\
+         \x20\x20\x20\x20xerj storage gc --index <NAME>      list (or --yes delete) orphan segment\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20bundles of an s3-backed index (see xerj\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20storage --help)\n\
          \n\
          OPTIONS (for `xerj [OPTIONS]`, the bare server start):\n\
          \x20\x20\x20\x20--config,   -c <PATH>  Path to TOML config file. CORS is off by default (no\n\
@@ -4969,6 +4981,12 @@ async fn async_main() -> Result<()> {
             .unwrap_or(1);
         std::process::exit(code);
     }
+    if matches!(argv1.as_deref(), Some("storage")) {
+        // Object-store maintenance (`xerj storage gc`): talks to the bucket
+        // with the node's [storage] config; the node need not be running.
+        let args: Vec<String> = xerj_common::argv::args_after_subcommand();
+        std::process::exit(storage_cli::run(&args).await);
+    }
     if matches!(argv1.as_deref(), Some("code")) {
         // Reference-coding retrieval (issue #977, previously xc.py): blocking
         // ES-compat client + local state ledger, synchronous — off the
@@ -5712,6 +5730,11 @@ async fn async_main() -> Result<()> {
             xerj_api::cluster_shard::ApiShardHandler::new(state.clone()),
         ));
         node.replay_committed().await;
+        if cfg.cluster.primary_failover_timeout_ms > 0 {
+            node.set_primary_failover_timeout(Some(std::time::Duration::from_millis(
+                cfg.cluster.primary_failover_timeout_ms,
+            )));
+        }
         let mut runner = ClusterRunner::new(node, tick, shutdown_rx);
         info!(node = %node_id, "Starting cluster runner (Raft mode)");
         tokio::spawn(async move { runner.run().await });
